@@ -1,11 +1,11 @@
 package app.miyuki.miyukihopperfilter.listener;
 
 import app.miyuki.miyukihopperfilter.MiyukiHopperFilter;
-import com.google.common.collect.ImmutableList;
+import org.bukkit.Location;
 import org.bukkit.Material;
 import org.bukkit.Rotation;
 import org.bukkit.block.Block;
-import org.bukkit.block.Chest;
+import org.bukkit.entity.Entity;
 import org.bukkit.entity.EntityType;
 import org.bukkit.entity.ItemFrame;
 import org.bukkit.event.EventHandler;
@@ -14,11 +14,28 @@ import org.bukkit.event.Listener;
 import org.bukkit.event.inventory.InventoryMoveItemEvent;
 import org.bukkit.event.inventory.InventoryType;
 import org.bukkit.inventory.DoubleChestInventory;
+import org.bukkit.util.BoundingBox;
 
-import java.util.Collections;
-import java.util.List;
+import java.util.EnumSet;
+import java.util.Set;
+import java.util.function.Predicate;
 
 public class HopperFilterListener implements Listener {
+
+    private static final Set<Rotation> BLACKLIST_ROTATIONS = EnumSet.of(
+            Rotation.CLOCKWISE_135,
+            Rotation.CLOCKWISE_45,
+            Rotation.COUNTER_CLOCKWISE_45,
+            Rotation.FLIPPED_45
+    );
+
+    private static final Predicate<Entity> IS_ITEM_FRAME = entity -> entity.getType() == EntityType.ITEM_FRAME;
+
+    private static final double FRAME_REACH = 0.1;
+
+    private enum FilterResult {
+        NO_FILTER, ALLOWED, DENIED
+    }
 
     private final boolean blacklistModeEnabled;
 
@@ -35,88 +52,85 @@ public class HopperFilterListener implements Listener {
 
     @EventHandler(ignoreCancelled = true, priority = EventPriority.HIGH)
     public void onHopperItemMove(InventoryMoveItemEvent event) {
-        var inventoryTarget = event.getDestination();
-        var inventoryTargetOwnerLocation = inventoryTarget.getLocation();
-
-        if (inventoryTargetOwnerLocation == null || event.getSource().getType() != InventoryType.HOPPER)
+        if (event.getSource().getType() != InventoryType.HOPPER)
             return;
 
-        var targetBlock = inventoryTargetOwnerLocation.getBlock();
-
-        var attachedItemFrames = getAttachedItemFramesWithItemInside(targetBlock);
-        if (attachedItemFrames.isEmpty())
+        var destination = event.getDestination();
+        var destinationType = destination.getType();
+        if (destinationType != InventoryType.HOPPER && !(chestFilterEnabled && destinationType == InventoryType.CHEST))
             return;
 
-        var canPass = attachedItemFrames.stream().anyMatch(itemFrame -> canPass(event.getItem().getType(), itemFrame));
-        if (!canPass)
+        var result = destination instanceof DoubleChestInventory doubleChest
+                ? filterDoubleChest(event, doubleChest)
+                : filter(event, destination.getLocation());
+
+        if (result == FilterResult.DENIED)
             event.setCancelled(true);
     }
 
-    private static final List<Rotation> BLACKLIST_ROTATIONS = List.of(
-            Rotation.CLOCKWISE_135,
-            Rotation.CLOCKWISE_45,
-            Rotation.COUNTER_CLOCKWISE_45,
-            Rotation.FLIPPED_45
-    );
+    private FilterResult filterDoubleChest(InventoryMoveItemEvent event, DoubleChestInventory doubleChest) {
+        var right = filter(event, doubleChest.getRightSide().getLocation());
+        if (right == FilterResult.ALLOWED)
+            return right;
 
-    public boolean canPass(Material itemType, ItemFrame itemFrame) {
-
-        var itemFrameItemType = itemFrame.getItem().getType();
-
-        if (!BLACKLIST_ROTATIONS.contains(itemFrame.getRotation()) && whitelistModeEnabled)
-            return itemFrameItemType == itemType;
-        else if (blacklistModeEnabled)
-            return itemFrameItemType != itemType;
-
-        return false;
+        var left = filter(event, doubleChest.getLeftSide().getLocation());
+        return left == FilterResult.NO_FILTER ? right : left;
     }
 
-    private List<ItemFrame> getAttachedItemFramesWithItemInside(Block target) {
-        return getAttachedItemFramesWithItemInside(target, true);
+    private FilterResult filter(InventoryMoveItemEvent event, Location location) {
+        if (location == null)
+            return FilterResult.NO_FILTER;
+
+        var target = location.getBlock();
+        if (!isFilterable(target.getType()))
+            return FilterResult.NO_FILTER;
+
+        Material itemType = null;
+
+        for (var entity : target.getWorld().getNearbyEntities(getSearchBox(target), IS_ITEM_FRAME)) {
+            var itemFrame = (ItemFrame) entity;
+            if (!isAttachedTo(itemFrame, target))
+                continue;
+
+            var filterType = itemFrame.getItem().getType();
+            if (filterType.isAir())
+                continue;
+
+            if (itemType == null)
+                itemType = event.getItem().getType();
+
+            if (canPass(itemType, filterType, itemFrame.getRotation()))
+                return FilterResult.ALLOWED;
+        }
+
+        return itemType == null ? FilterResult.NO_FILTER : FilterResult.DENIED;
     }
 
-    private List<ItemFrame> getAttachedItemFramesWithItemInside(Block target, boolean checkChest) {
+    private boolean canPass(Material itemType, Material filterType, Rotation rotation) {
+        if (whitelistModeEnabled && !BLACKLIST_ROTATIONS.contains(rotation))
+            return filterType == itemType;
 
-        var state = target.getState();
+        return blacklistModeEnabled && filterType != itemType;
+    }
 
-        if (chestFilterEnabled && checkChest && state instanceof Chest chest && chest.getInventory() instanceof DoubleChestInventory doubleChestInventory) {
-            var doubleChest = doubleChestInventory.getHolder();
-            if (doubleChest == null)
-                return Collections.emptyList();
+    private boolean isFilterable(Material type) {
+        return type == Material.HOPPER
+                || chestFilterEnabled && (type == Material.CHEST || type == Material.TRAPPED_CHEST);
+    }
 
-            var rightChest = (Chest) doubleChest.getRightSide();
-            var leftChest = (Chest) doubleChest.getLeftSide();
-            if (rightChest == null || leftChest == null)
-                return Collections.emptyList();
+    private static boolean isAttachedTo(ItemFrame itemFrame, Block target) {
+        return itemFrame.getLocation().getBlock().getRelative(itemFrame.getAttachedFace()).equals(target);
+    }
 
-            var rightChestLocation = rightChest.getLocation();
-            var leftChestLocation = leftChest.getLocation();
+    private static BoundingBox getSearchBox(Block target) {
+        int x = target.getX();
+        int y = target.getY();
+        int z = target.getZ();
 
-            var rightChestItemFrames = getAttachedItemFramesWithItemInside(rightChestLocation.getBlock(), false);
-            var leftChestItemFrames = getAttachedItemFramesWithItemInside(leftChestLocation.getBlock(), false);
-
-            return ImmutableList.<ItemFrame>builder()
-                    .addAll(rightChestItemFrames)
-                    .addAll(leftChestItemFrames)
-                    .build();
-        }
-
-        if (chestFilterEnabled) {
-            if (target.getType() != Material.HOPPER
-                    && target.getType() != Material.CHEST
-                    && target.getType() != Material.TRAPPED_CHEST)
-                return Collections.emptyList();
-        } else {
-            if (target.getType() != Material.HOPPER)
-                return Collections.emptyList();
-        }
-
-        return target.getWorld().getNearbyEntities(target.getLocation(), 2, 1, 2, entity -> entity.getType() == EntityType.ITEM_FRAME)
-                .stream()
-                .map(ItemFrame.class::cast)
-                .filter(itemFrame -> !itemFrame.getItem().getType().isAir())
-                .filter(itemFrame -> itemFrame.getLocation().getBlock().getRelative(itemFrame.getAttachedFace()).equals(target))
-                .toList();
+        return new BoundingBox(
+                x - FRAME_REACH, y - FRAME_REACH, z - FRAME_REACH,
+                x + 1 + FRAME_REACH, y + 1, z + 1 + FRAME_REACH
+        );
     }
 
 }
